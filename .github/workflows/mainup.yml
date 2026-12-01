@@ -1,0 +1,142 @@
+name: Build PanVK (patched)
+
+on:
+  workflow_dispatch:
+    inputs:
+      flags:
+        description: "PANVK_DEBUG flags baked into the driver, comma separated, e.g. no_crc,noafbc (empty = none)"
+        required: false
+        default: "no_crc"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Download source zip from this repo's release "src"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download src --repo "${{ github.repository }}" --pattern '*.zip' --dir src_zip
+          unzip -q src_zip/*.zip -d work
+          ls work
+
+      - name: Apply patch (bake flags into driver)
+        run: |
+          cd work/mali-panvk-*
+          cat > /tmp/p.patch <<'PATCH_EOF'
+          --- panvk_instance.c.orig	2026-12-01 01:26:49.177685200 +0000
+          +++ /tmp/pi_new.c	2026-12-01 02:59:07.204646795 +0000
+          @@ -10,6 +10,8 @@
+            * SPDX-License-Identifier: MIT
+            */
+
+          +#include <stdio.h>
+          +#include <string.h>
+           #include <sys/stat.h>
+
+           #include "util/build_id.h"
+          @@ -61,11 +63,48 @@
+
+           uint64_t panvk_debug;
+
+          +/* Fallback for launchers that cannot set environment variables: flags baked
+          + * in at build time, or read from a one-line text file. PANVK_DEBUG, when set,
+          + * always wins. */
+          +static const char *const panvk_default_debug = "@PANVK_FLAGS@";
+          +
+          +static const char *const panvk_debug_files[] = {
+          +   "/storage/emulated/0/Download/panvk_debug.txt",
+          +   "/sdcard/Download/panvk_debug.txt",
+          +   "/data/local/tmp/panvk_debug.txt",
+          +};
+          +
+          +static bool
+          +panvk_debug_read_file(char *buf, size_t size)
+          +{
+          +   for (unsigned i = 0; i < ARRAY_SIZE(panvk_debug_files); i++) {
+          +      FILE *f = fopen(panvk_debug_files[i], "r");
+          +      if (!f)
+          +         continue;
+          +
+          +      bool ok = fgets(buf, size, f) != NULL;
+          +      fclose(f);
+          +      if (!ok)
+          +         continue;
+          +
+          +      buf[strcspn(buf, "\r\n")] = '\0';
+          +      return buf[0] != '\0';
+          +   }
+          +   return false;
+          +}
+          +
+           static void
+           panvk_debug_init_once(void)
+           {
+          -   panvk_debug =
+          -      parse_debug_string(os_get_option("PANVK_DEBUG"), panvk_debug_options);
+          +   const char *env = os_get_option("PANVK_DEBUG");
+          +   char file_flags[256];
+          +
+          +   if (!env && panvk_debug_read_file(file_flags, sizeof(file_flags)))
+          +      env = file_flags;
+          +   if (!env && panvk_default_debug[0] != '\0')
+          +      env = panvk_default_debug;
+          +
+          +   panvk_debug = parse_debug_string(env, panvk_debug_options);
+           }
+
+           static void
+          PATCH_EOF
+          patch src/panfrost/vulkan/panvk_instance.c < /tmp/p.patch
+          FLAGS="${{ inputs.flags }}"
+          if ! echo "$FLAGS" | grep -Eq '^[a-z0-9_,]*$'; then echo "bad flags: $FLAGS"; exit 1; fi
+          sed -i "s|@PANVK_FLAGS@|$FLAGS|" src/panfrost/vulkan/panvk_instance.c
+          grep -n "panvk_default_debug =" src/panfrost/vulkan/panvk_instance.c
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build glslang-tools pkg-config python3-pip wget lsb-release software-properties-common gnupg
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install -y llvm-21-dev libclang-21-dev clang-21 libclc-21-dev cmake git
+          pip install --break-system-packages meson mako packaging pyyaml
+
+      - name: Build SPIRV-LLVM-Translator 21 from source
+        run: |
+          git clone --depth 1 --branch llvm_release_210 https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git
+          HDR="$(cat SPIRV-LLVM-Translator/spirv-headers-tag.conf)"
+          git clone https://github.com/KhronosGroup/SPIRV-Headers.git
+          git -C SPIRV-Headers checkout "$HDR"
+          cmake -S SPIRV-LLVM-Translator -B build-spirv -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DLLVM_DIR=/usr/lib/llvm-21/lib/cmake/llvm \
+            -DLLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR="$PWD/SPIRV-Headers" \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DBUILD_SHARED_LIBS=ON
+          ninja -C build-spirv
+          sudo ninja -C build-spirv install
+          sudo ldconfig
+          echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig" >> "$GITHUB_ENV"
+          ls /usr/local/lib/pkgconfig || true
+
+      - name: Install Android NDK r29
+        run: |
+          wget -q https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q android-ndk-r29-linux.zip
+          echo "ANDROID_NDK_HOME=$PWD/android-ndk-r29" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          cd work/mali-panvk-*
+          export PATH="/usr/lib/llvm-21/bin:$PATH"
+          ./build.sh "$ANDROID_NDK_HOME"
+
+      - name: Upload driver zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: panvk-flags-${{ github.run_number }}
+          path: work/mali-panvk-*/dist/*.zip
