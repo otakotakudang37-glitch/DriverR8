@@ -22,6 +22,8 @@ jobs:
           ls work
 
       - name: Apply patch (bake flags into driver)
+        env:
+          FLAGS_IN: ${{ inputs.flags }}
         run: |
           cd work/mali-panvk-*
           cat > /tmp/p.patch <<'PATCH_EOF'
@@ -89,8 +91,8 @@ jobs:
            static void
           PATCH_EOF
           patch src/panfrost/vulkan/panvk_instance.c < /tmp/p.patch
-          FLAGS="${{ inputs.flags }}"
-          if ! echo "$FLAGS" | grep -Eq '^[a-z0-9_,]*$'; then echo "bad flags: $FLAGS"; exit 1; fi
+          FLAGS="$(printf '%s' "$FLAGS_IN" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_,')"
+          echo "flags used: [$FLAGS]"
           sed -i "s|@PANVK_FLAGS@|$FLAGS|" src/panfrost/vulkan/panvk_instance.c
           grep -n "panvk_default_debug =" src/panfrost/vulkan/panvk_instance.c
 
@@ -140,3 +142,4 @@ jobs:
         with:
           name: panvk-flags-${{ github.run_number }}
           path: work/mali-panvk-*/dist/*.zip
+          
